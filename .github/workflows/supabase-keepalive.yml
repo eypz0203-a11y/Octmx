@@ -1,0 +1,39 @@
+name: Supabase Keep-Alive
+
+# Supabase ucretsiz plan, 7 gun hic istek gelmezse projeyi duraklatir.
+# Bu is akisi 3 gunde bir kucuk bir okuma istegi atarak projeyi uyanik tutar.
+# Gerekli secrets (Settings -> Secrets and variables -> Actions):
+#   SUPABASE_URL       or. https://xxxxx.supabase.co
+#   SUPABASE_ANON_KEY  public anon key (yazma yetkisi yok, RLS korur)
+
+on:
+  schedule:
+    # Her 3 gunde bir, 03:00 UTC
+    - cron: '0 3 */3 * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Supabase ping
+        env:
+          SB_URL: ${{ secrets.SUPABASE_URL }}
+          SB_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          if [ -z "$SB_URL" ] || [ -z "$SB_KEY" ]; then
+            echo "::error::SUPABASE_URL veya SUPABASE_ANON_KEY secret tanimli degil."
+            exit 1
+          fi
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 --retry 3 --retry-delay 10 \
+            "$SB_URL/rest/v1/remote_settings?select=key&limit=1" \
+            -H "apikey: $SB_KEY" \
+            -H "Authorization: Bearer $SB_KEY")
+          echo "HTTP $code"
+          case "$code" in
+            200|206) echo "Supabase uyanik." ;;
+            *) echo "::warning::Beklenmeyen yanit: HTTP $code (proje uyaniyor olabilir)" ;;
+          esac
