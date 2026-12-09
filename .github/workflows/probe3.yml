@@ -1,0 +1,66 @@
+name: oc-probe3
+on:
+  workflow_dispatch:
+concurrency:
+  group: oc-probe3
+  cancel-in-progress: true
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install opencode
+        run: |
+          curl -fsSL https://opencode.ai/install | bash || true
+          echo "$HOME/.opencode/bin" >> $GITHUB_PATH
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+      - name: Probe json stream
+        env:
+          CF_TOKEN: ${{ secrets.CF_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CF_ACCOUNT }}
+          CF_KV: ${{ secrets.CF_KV }}
+        run: |
+          set +e
+          export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
+          mkdir -p work && cp opencode.jsonc work/opencode.jsonc
+          cd work
+          O=/tmp/p3.txt
+          : > $O
+          echo "=== run1 (json, timestamped) ===" >> $O
+          ( opencode run --format json -m opencode/big-pickle "Count 1 to 10 separated by spaces, nothing else." 2>&1 | while IFS= read -r l; do printf '%s %s\n' "$(date +%s.%N)" "$l"; done ) > /tmp/r1.txt 2>&1 &
+          P1=$!
+          sleep 100; kill $P1 2>/dev/null
+          echo "lines: $(wc -l < /tmp/r1.txt)" >> $O
+          head -c 2500 /tmp/r1.txt >> $O
+          echo >> $O
+          echo "=== first/last timestamps ===" >> $O
+          head -1 /tmp/r1.txt | cut -c1-20 >> $O
+          tail -1 /tmp/r1.txt | cut -c1-20 >> $O
+          echo "=== session id hunt ===" >> $O
+          grep -o '"sessionID":"[^"]*"' /tmp/r1.txt | head -3 >> $O
+          grep -o '"id":"ses_[^"]*"' /tmp/r1.txt | head -3 >> $O
+          SID=$(grep -o '"sessionID":"[^"]*"' /tmp/r1.txt | head -1 | cut -d'"' -f4)
+          echo "SID=$SID" >> $O
+          echo "=== run2 (continue session) ===" >> $O
+          timeout 90 opencode run --format json -m opencode/big-pickle -s "$SID" "What number did I ask you to count to? One word answer." > /tmp/r2.txt 2>&1
+          head -c 1500 /tmp/r2.txt >> $O
+          echo >> $O
+          echo "=== json types run1 ===" >> $O
+          grep -o '"type":"[a-zA-Z._]*"' /tmp/r1.txt | sort | uniq -c | sort -rn | head -25 >> $O
+          echo "=== sample line 1 ===" >> $O
+          head -1 /tmp/r1.txt | cut -c21-900 >> $O
+          echo >> $O
+          echo "=== sample line 2 ===" >> $O
+          sed -n '2p' /tmp/r1.txt | cut -c21-900 >> $O
+          node -e "
+            const fs=require('fs');
+            const body=fs.readFileSync('/tmp/p3.txt','utf8');
+            const url='https://api.cloudflare.com/client/v4/accounts/'+process.env.CF_ACCOUNT+'/storage/kv/namespaces/'+process.env.CF_KV+'/values/probe3';
+            fetch(url,{method:'PUT',headers:{Authorization:'Bearer '+process.env.CF_TOKEN,'Content-Type':'text/plain'},body})
+              .then(r=>console.log('kv',r.status)).catch(e=>console.log('kv fail',e.message));
+          "
+          echo done
