@@ -145,6 +145,24 @@ function sendSse(res, text, model) {
 }
 
 const server = http.createServer((req, res) => {
+  try {
+    handle(req, res);
+  } catch (e) {
+    ERRORS.push({ t: Date.now(), where: 'handle', msg: e && e.message, stack: String(e && e.stack || '').slice(0, 600) });
+    try { sendJson(res, 500, { error: { type: 'BridgeError', message: String(e && e.message) } }); } catch (_) {}
+  }
+});
+
+const ERRORS = [];
+let LAST_RUN = null;
+process.on('uncaughtException', (e) => {
+  ERRORS.push({ t: Date.now(), where: 'uncaught', msg: e && e.message, stack: String(e && e.stack || '').slice(0, 600) });
+});
+process.on('unhandledRejection', (e) => {
+  ERRORS.push({ t: Date.now(), where: 'rejection', msg: e && e.message, stack: String(e && e.stack || '').slice(0, 600) });
+});
+
+function handle(req, res) {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
@@ -169,6 +187,11 @@ const server = http.createServer((req, res) => {
       sendJson(res, 401, { error: { type: 'AuthError', message: 'Missing API key.' } });
       return;
     }
+  }
+
+  if (req.method === 'GET' && url === '/debug') {
+    sendJson(res, 200, { errors: ERRORS.slice(-20), lastRun: LAST_RUN });
+    return;
   }
 
   if (req.method === 'GET' && (url === '/v1/models' || url === '/models')) {
@@ -199,6 +222,7 @@ const server = http.createServer((req, res) => {
       }
       const started = Date.now();
       const r = await runCli(model, prompt);
+      LAST_RUN = { model, ms: Date.now() - started, ok: r.ok, error: r.error || '', err: String(r.err || '').slice(-1200) };
       if (!r.ok) {
         sendJson(res, 502, { error: { type: 'UpstreamError', message: r.error } });
         return;
@@ -222,7 +246,7 @@ const server = http.createServer((req, res) => {
   }
 
   sendJson(res, 404, { error: { type: 'NotFound', message: 'Use /v1/chat/completions or /v1/models' } });
-});
+}
 
 server.listen(PORT, HOST, () => {
   console.log('oc-bridge on http://' + HOST + ':' + PORT + '/v1  model=' + DEFAULT_MODEL + '  bin=' + BIN);
