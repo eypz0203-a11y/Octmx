@@ -133,20 +133,20 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (TOKEN) {
-    const auth = String(req.headers.authorization || '');
-    if (auth !== 'Bearer ' + TOKEN) {
-      sendJson(res, 401, { error: { type: 'AuthError', message: 'Missing API key.' } });
-      return;
-    }
-  }
-
   const url = String(req.url || '').split('?')[0];
 
   if (req.method === 'GET' && (url === '/health' || url === '/')) {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     res.end('ok');
     return;
+  }
+
+  if (TOKEN) {
+    const auth = String(req.headers.authorization || '');
+    if (auth !== 'Bearer ' + TOKEN) {
+      sendJson(res, 401, { error: { type: 'AuthError', message: 'Missing API key.' } });
+      return;
+    }
   }
 
   if (req.method === 'GET' && (url === '/v1/models' || url === '/models')) {
