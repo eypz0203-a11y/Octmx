@@ -194,6 +194,10 @@ jobs:
             echo "handover done, next run already alive"
             exit 0
           fi
+          if [ ! -f .timeout ]; then
+            echo "run ended early (cancelled or failed) - not redispatching"
+            exit 0
+          fi
           if [ -z "$GH_PAT" ]; then
             echo "GH_PAT not set, relying on cron"
             exit 0
