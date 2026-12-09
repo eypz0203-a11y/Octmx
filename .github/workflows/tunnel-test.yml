@@ -1,0 +1,29 @@
+name: tunnel-test
+on:
+  workflow_dispatch:
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: serveo
+        run: |
+          python3 -m http.server 8787 --bind 127.0.0.1 >/dev/null 2>&1 &
+          sleep 1
+          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o ServerAliveInterval=10 -o ExitOnForwardFailure=yes \
+              -R octmx-relay:80:127.0.0.1:8787 serveo.net > /tmp/serveo.log 2>&1 &
+          for i in $(seq 1 25); do sleep 2; grep -qi "forwarding\|https://" /tmp/serveo.log && break; done
+          echo "--- serveo.log ---"; cat /tmp/serveo.log
+          echo "--- probe ---"
+          curl -s -m 20 -o /dev/null -w "probe=%{http_code}\n" https://octmx-relay.serveo.net || true
+      - name: localhost.run
+        if: always()
+        run: |
+          pkill -f "http.server 8787" || true
+          python3 -m http.server 8788 --bind 127.0.0.1 >/dev/null 2>&1 &
+          sleep 1
+          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o ServerAliveInterval=10 -R 80:127.0.0.1:8788 nokey@localhost.run > /tmp/lhr.log 2>&1 &
+          sleep 20
+          echo "--- lhr.log ---"; cat /tmp/lhr.log
