@@ -67,10 +67,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NGROK_TOKEN: ${{ secrets.NGROK_TOKEN }}
           NGROK_DOMAIN: ${{ secrets.NGROK_DOMAIN }}
+          USE_NGROK: ${{ secrets.USE_NGROK }}
         run: |
           set -e
           URL=""
-          if [ -n "$NGROK_TOKEN" ] && [ -n "$NGROK_DOMAIN" ]; then
+          if [ -n "$USE_NGROK" ] && [ -n "$NGROK_TOKEN" ] && [ -n "$NGROK_DOMAIN" ]; then
             echo "using ngrok static domain $NGROK_DOMAIN"
             nohup ngrok http 8801 --url="https://$NGROK_DOMAIN" --authtoken="$NGROK_TOKEN" --log=stdout > ngrok.log 2>&1 &
             for i in $(seq 1 30); do
