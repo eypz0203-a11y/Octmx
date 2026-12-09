@@ -1,0 +1,68 @@
+name: oc-probe2
+on:
+  workflow_dispatch:
+concurrency:
+  group: oc-probe2
+  cancel-in-progress: true
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install opencode
+        run: |
+          curl -fsSL https://opencode.ai/install | bash || true
+          echo "$HOME/.opencode/bin" >> $GITHUB_PATH
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+      - name: Probe events
+        env:
+          CF_TOKEN: ${{ secrets.CF_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CF_ACCOUNT }}
+          CF_KV: ${{ secrets.CF_KV }}
+        run: |
+          set +e
+          export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
+          O=/tmp/p2.txt
+          : > $O
+          nohup opencode serve --port 4096 --hostname 127.0.0.1 > /tmp/serve.log 2>&1 &
+          sleep 12
+          echo "=== health ===" >> $O
+          curl -s -m 5 http://127.0.0.1:4096/global/health >> $O 2>&1
+          echo >> $O
+          echo "=== create session ===" >> $O
+          SID=$(curl -s -m 10 -X POST http://127.0.0.1:4096/session -H 'Content-Type: application/json' -d '{"title":"probe"}' | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{const j=JSON.parse(s);console.log(j.id||j.sessionID||'')}catch(e){console.log('ERR '+s.slice(0,200))}})")
+          echo "SID=$SID" >> $O
+          echo "=== event capture (25s) ===" >> $O
+          ( timeout 25 curl -sN http://127.0.0.1:4096/event > /tmp/ev.txt 2>&1 ) &
+          sleep 2
+          echo "=== message post ===" >> $O
+          curl -s -m 60 -X POST "http://127.0.0.1:4096/session/$SID/message" \
+            -H 'Content-Type: application/json' \
+            -d '{"parts":[{"type":"text","text":"Reply with exactly: PROBE-OK"}]}' > /tmp/msg.json 2>&1
+          echo "msg bytes: $(wc -c < /tmp/msg.json)" >> $O
+          head -c 1500 /tmp/msg.json >> $O
+          echo >> $O
+          wait
+          echo "=== event stream (first 6000 chars) ===" >> $O
+          head -c 6000 /tmp/ev.txt >> $O
+          echo >> $O
+          echo "=== event types ===" >> $O
+          grep -o '"type":"[a-zA-Z.]*"' /tmp/ev.txt | sort | uniq -c | sort -rn | head -40 >> $O
+          echo "=== cli json format ===" >> $O
+          timeout 90 opencode run --format json -m opencode/big-pickle "Reply with exactly: CLIJSON-OK" > /tmp/cli.json 2>&1
+          head -c 3000 /tmp/cli.json >> $O
+          echo >> $O
+          echo "=== cli json types ===" >> $O
+          grep -o '"type":"[a-zA-Z._]*"' /tmp/cli.json | sort | uniq -c | sort -rn | head -30 >> $O
+          node -e "
+            const fs=require('fs');
+            const body=fs.readFileSync('/tmp/p2.txt','utf8');
+            const url='https://api.cloudflare.com/client/v4/accounts/'+process.env.CF_ACCOUNT+'/storage/kv/namespaces/'+process.env.CF_KV+'/values/probe2';
+            fetch(url,{method:'PUT',headers:{Authorization:'Bearer '+process.env.CF_TOKEN,'Content-Type':'text/plain'},body})
+              .then(r=>console.log('kv',r.status)).catch(e=>console.log('kv fail',e.message));
+          "
+          echo done
