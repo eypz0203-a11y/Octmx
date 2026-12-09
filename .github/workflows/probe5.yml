@@ -1,0 +1,64 @@
+name: oc-probe5
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: oc-npm-v4
+          restore-keys: oc-npm-
+      - name: Install
+        run: |
+          command -v opencode >/dev/null 2>&1 || npm i -g opencode-ai@latest --prefer-offline --silent
+          opencode --version
+      - name: Probe server streaming
+        env:
+          CF_TOKEN: ${{ secrets.CF_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CF_ACCOUNT }}
+          CF_KV: ${{ secrets.CF_KV }}
+        run: |
+          set +e
+          mkdir -p work && cp opencode.jsonc work/opencode.jsonc
+          cd work
+          O=/tmp/p5.txt; : > $O
+          nohup opencode serve --port 4096 --hostname 127.0.0.1 > /tmp/s.log 2>&1 &
+          for i in $(seq 1 40); do curl -fsS -m 2 http://127.0.0.1:4096/global/health >/dev/null 2>&1 && break; sleep 1; done
+          echo "health: $(curl -s -m 5 http://127.0.0.1:4096/global/health)" >> $O
+          SID=$(curl -s -m 10 -X POST http://127.0.0.1:4096/session -H 'Content-Type: application/json' -d '{"title":"p4"}' | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{console.log(JSON.parse(s).id||'')}catch(e){console.log('')}})")
+          echo "SID=$SID" >> $O
+          ( timeout 40 curl -sN http://127.0.0.1:4096/event > /tmp/ev.txt 2>&1 ) &
+          sleep 2
+          echo "--- prompt_async ---" >> $O
+          curl -s -m 20 -X POST "http://127.0.0.1:4096/session/$SID/prompt_async" \
+            -H 'Content-Type: application/json' \
+            -d '{"model":{"providerID":"opencode","modelID":"big-pickle"},"agent":"relay","parts":[{"type":"text","text":"Count 1 to 30 separated by spaces."}]}' | head -c 400 >> $O
+          echo >> $O
+          sleep 42
+          echo "--- event lines ---" >> $O
+          wc -l < /tmp/ev.txt >> $O
+          echo "--- event types ---" >> $O
+          grep -o '"type":"[a-zA-Z._]*"' /tmp/ev.txt | sort | uniq -c | sort -rn | head -30 >> $O
+          echo "--- part text events count ---" >> $O
+          grep -c 'message.part.updated' /tmp/ev.txt >> $O
+          echo "--- first 5 part.delta payloads ---" >> $O
+          grep 'message.part.delta' /tmp/ev.txt | head -5 | cut -c1-900 >> $O
+          echo "--- last 3 part.delta payloads ---" >> $O
+          grep 'message.part.delta' /tmp/ev.txt | tail -3 | cut -c1-900 >> $O
+          echo "--- distinct text lengths seen ---" >> $O
+          grep -o '"text":"[^"]*"' /tmp/ev.txt | awk '{print length($0)}' | sort -n | uniq -c | head -20 >> $O
+          node -e "
+            const fs=require('fs');
+            const body=fs.readFileSync('/tmp/p5.txt','utf8');
+            const url='https://api.cloudflare.com/client/v4/accounts/'+process.env.CF_ACCOUNT+'/storage/kv/namespaces/'+process.env.CF_KV+'/values/probe5';
+            fetch(url,{method:'PUT',headers:{Authorization:'Bearer '+process.env.CF_TOKEN,'Content-Type':'text/plain'},body})
+              .then(r=>console.log('kv',r.status)).catch(e=>console.log('kv fail',e.message));
+          "
+          echo done
