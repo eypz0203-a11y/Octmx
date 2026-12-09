@@ -279,15 +279,6 @@ function handle(req, res) {
     return;
   }
 
-  if (TOKEN) {
-    const auth = req.headers['authorization'] || '';
-    const got = auth.replace(/^Bearer\s+/i, '').trim();
-    if (got !== TOKEN) {
-      sendJson(res, 401, { error: { type: 'Unauthorized', message: 'Invalid API key' } });
-      return;
-    }
-  }
-
   if (url === '/health' || url === '/') {
     sendJson(res, 200, {
       ok: true,
@@ -309,6 +300,15 @@ function handle(req, res) {
       errors: STATE.errors.slice(-5)
     });
     return;
+  }
+
+  if (TOKEN) {
+    const auth = req.headers['authorization'] || '';
+    const got = auth.replace(/^Bearer\s+/i, '').trim();
+    if (got !== TOKEN) {
+      sendJson(res, 401, { error: { type: 'Unauthorized', message: 'Invalid API key' } });
+      return;
+    }
   }
 
   if (url === '/v1/models' || url === '/models') {
