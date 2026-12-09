@@ -1,5 +1,4 @@
 name: oc-relay
-
 on:
   schedule:
     - cron: "0 */6 * * *"
@@ -7,10 +6,11 @@ on:
 
 concurrency:
   group: oc-relay
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   relay:
@@ -24,19 +24,31 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install opencode + cloudflared + ngrok
+      - name: Cache opencode
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.npm
+            ~/.local/share/opencode
+          key: oc-${{ runner.os }}-${{ hashFiles('oc-bridge.js') }}-v4
+          restore-keys: |
+            oc-${{ runner.os }}-
+
+      - name: Install opencode + cloudflared
         run: |
           set -e
-          npm i -g opencode-ai@latest --silent
+          if command -v opencode >/dev/null 2>&1; then
+            echo "opencode already present"
+          else
+            npm i -g opencode-ai@latest --prefer-offline --silent
+          fi
           opencode --version || true
-          curl -fsSL -o /usr/local/bin/cloudflared \
-            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-          chmod +x /usr/local/bin/cloudflared
+          if ! command -v cloudflared >/dev/null 2>&1; then
+            curl -fsSL -o /usr/local/bin/cloudflared \
+              https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+            chmod +x /usr/local/bin/cloudflared
+          fi
           cloudflared --version
-          curl -fsSL -o ngrok.tgz https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz
-          tar xzf ngrok.tgz -C /usr/local/bin
-          chmod +x /usr/local/bin/ngrok
-          ngrok --version
 
       - name: Start bridge
         env:
@@ -44,14 +56,16 @@ jobs:
         run: |
           set -e
           mkdir -p work
+          mkdir -p "$HOME/.local/share/opencode"
           cp opencode.jsonc work/opencode.jsonc
           OPENCODE_CWD="$PWD/work" \
+          OC_SESSION_FILE="$HOME/.local/share/opencode/bridge-sessions.json" \
           OC_TOKEN="$OC_TOKEN" \
           PORT=8801 \
           OC_TIMEOUT_MS=300000 \
           OPENCODE_DISABLE_TELEMETRY=1 \
           nohup node oc-bridge.js > bridge.log 2>&1 &
-          for i in $(seq 1 20); do
+          for i in $(seq 1 25); do
             if curl -fsS http://127.0.0.1:8801/health >/dev/null 2>&1; then
               echo "bridge up"
               exit 0
@@ -65,35 +79,18 @@ jobs:
       - name: Open tunnel
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NGROK_TOKEN: ${{ secrets.NGROK_TOKEN }}
-          NGROK_DOMAIN: ${{ secrets.NGROK_DOMAIN }}
-          USE_NGROK: ${{ secrets.USE_NGROK }}
           CF_TOKEN: ${{ secrets.CF_TOKEN }}
           CF_ACCOUNT: ${{ secrets.CF_ACCOUNT }}
           CF_KV: ${{ secrets.CF_KV }}
         run: |
           set -e
           URL=""
-          if [ -n "$USE_NGROK" ] && [ -n "$NGROK_TOKEN" ] && [ -n "$NGROK_DOMAIN" ]; then
-            echo "using ngrok static domain $NGROK_DOMAIN"
-            nohup ngrok http 8801 --url="https://$NGROK_DOMAIN" --authtoken="$NGROK_TOKEN" --log=stdout > ngrok.log 2>&1 &
-            for i in $(seq 1 30); do
-              if curl -fsS -m 10 "https://$NGROK_DOMAIN/health" >/dev/null 2>&1; then
-                URL="https://$NGROK_DOMAIN"
-                break
-              fi
-              sleep 2
-            done
-            if [ -z "$URL" ]; then echo "ngrok failed"; tail -30 ngrok.log || true; fi
-          fi
-          if [ -z "$URL" ]; then
-            nohup cloudflared tunnel --url http://127.0.0.1:8801 --no-autoupdate > cf.log 2>&1 &
-            for i in $(seq 1 40); do
-              URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' cf.log | head -1 || true)
-              [ -n "$URL" ] && break
-              sleep 2
-            done
-          fi
+          nohup cloudflared tunnel --url http://127.0.0.1:8801 --no-autoupdate > cf.log 2>&1 &
+          for i in $(seq 1 45); do
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' cf.log | head -1 || true)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
           if [ -z "$URL" ]; then
             echo "cloudflared failed, trying localhost.run"
             ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 \
@@ -109,16 +106,17 @@ jobs:
             tail -40 cf.log
             exit 1
           fi
+          echo "$URL" > .myurl
           echo "BASE_URL=$URL/v1" >> "$GITHUB_ENV"
-          echo "cf_token_len=${#CF_TOKEN} cf_acc_len=${#CF_ACCOUNT} cf_kv_len=${#CF_KV}"
-          if [ -n "$CF_TOKEN" ] && [ -n "$CF_ACCOUNT" ] && [ -n "$CF_KV" ]; then
-            code=$(curl -s -m 15 -o /dev/null -w '%{http_code}' -X PUT \
-              "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/storage/kv/namespaces/$CF_KV/values/url" \
-              -H "Authorization: Bearer $CF_TOKEN" -H "Content-Type: text/plain" --data "$URL" || echo 000)
-            echo "kv write http=$code"
-          else
-            echo "kv skipped: missing secret"
-          fi
+          echo "MY_URL=$URL" >> "$GITHUB_ENV"
+          code=$(curl -s -m 15 -o /dev/null -w '%{http_code}' -X PUT \
+            "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/storage/kv/namespaces/$CF_KV/values/url" \
+            -H "Authorization: Bearer $CF_TOKEN" -H "Content-Type: text/plain" --data "$URL" || echo 000)
+          echo "kv write http=$code"
+          curl -s -m 15 -X PUT \
+            "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/storage/kv/namespaces/$CF_KV/values/started" \
+            -H "Authorization: Bearer $CF_TOKEN" -H "Content-Type: text/plain" \
+            --data "$(date -u +%s)" >/dev/null || true
           export U="$URL/v1"
           node -e '
           const url = process.env.U;
@@ -132,7 +130,7 @@ jobs:
             const body = { message: "relay url", content: Buffer.from(url).toString("base64"), branch: "main" };
             if (sha) body.sha = sha;
             const r = await fetch(api, { method: "PUT", headers: { ...h, "Content-Type": "application/json" }, body: JSON.stringify(body) });
-            console.log("url.txt ->", r.status, (await r.text()).slice(0, 200));
+            console.log("url.txt ->", r.status);
           })();
           '
           {
@@ -144,36 +142,62 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "URL=$URL/v1"
 
-      - name: Notify telegram
+      - name: Supersede older runs
+        if: env.MY_URL != ''
         env:
-          TG_TOKEN: ${{ secrets.TG_TOKEN }}
-          TG_CHAT: ${{ secrets.TG_CHAT }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT" ]; then
-            echo "telegram secrets not set, skipping"
-            exit 0
-          fi
-          curl -s -X POST "https://api.telegram.org/bot$TG_TOKEN/sendMessage" \
-            --data-urlencode "chat_id=$TG_CHAT" \
-            --data-urlencode "text=oc-relay: $BASE_URL" >/dev/null
+          set +e
+          node -e '
+          const t = process.env.GITHUB_TOKEN;
+          const repo = process.env.GITHUB_REPOSITORY;
+          const mine = Number(process.env.GITHUB_RUN_ID);
+          const h = { Authorization: "Bearer " + t, Accept: "application/vnd.github+json", "User-Agent": "relay" };
+          (async () => {
+            const r = await fetch("https://api.github.com/repos/" + repo + "/actions/workflows/oc-bridge.yml/runs?status=in_progress&per_page=20", { headers: h });
+            const j = await r.json();
+            for (const run of (j.workflow_runs || [])) {
+              if (run.id === mine) continue;
+              const c = await fetch("https://api.github.com/repos/" + repo + "/actions/runs/" + run.id + "/cancel", { method: "POST", headers: h });
+              console.log("cancel", run.id, c.status);
+            }
+          })();
+          '
+          sleep 3
 
       - name: Keep alive
+        env:
+          CF_TOKEN: ${{ secrets.CF_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CF_ACCOUNT }}
+          CF_KV: ${{ secrets.CF_KV }}
+          MY_URL: ${{ env.MY_URL }}
         run: |
-          for i in $(seq 1 115); do
-            sleep 180
-            if ! curl -fsS http://127.0.0.1:8801/health >/dev/null 2>&1; then
+          for i in $(seq 1 160); do
+            sleep 120
+            if ! curl -fsS -m 10 http://127.0.0.1:8801/health >/dev/null 2>&1; then
               echo "bridge died at cycle $i"
               tail -80 bridge.log
               exit 1
             fi
-            echo "alive $i/115"
+            live=$(curl -s -m 10 "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/storage/kv/namespaces/$CF_KV/values/url" -H "Authorization: Bearer $CF_TOKEN" || true)
+            if [ -n "$live" ] && [ "$live" != "$MY_URL" ]; then
+              echo "superseded by $live -> handing over"
+              touch .handover
+              exit 0
+            fi
+            echo "alive $i/160"
           done
+          touch .timeout
 
       - name: Redispatch next run
         if: always()
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
         run: |
+          if [ -f .handover ]; then
+            echo "handover done, next run already alive"
+            exit 0
+          fi
           if [ -z "$GH_PAT" ]; then
             echo "GH_PAT not set, relying on cron"
             exit 0
