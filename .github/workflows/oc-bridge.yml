@@ -45,6 +45,12 @@ jobs:
             chmod +x /usr/local/bin/cloudflared
           fi
           cloudflared --version
+          if ! command -v ngrok >/dev/null 2>&1; then
+            curl -fsSL -o /tmp/ngrok.tgz https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz
+            tar xzf /tmp/ngrok.tgz -C /usr/local/bin
+            chmod +x /usr/local/bin/ngrok
+          fi
+          ngrok --version || true
 
       - name: Start bridge
         env:
@@ -75,13 +81,29 @@ jobs:
       - name: Open tunnel
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NGROK_TOKEN: ${{ secrets.NGROK_TOKEN }}
+          NGROK_DOMAIN: ${{ secrets.NGROK_DOMAIN }}
           CF_TOKEN: ${{ secrets.CF_TOKEN }}
           CF_ACCOUNT: ${{ secrets.CF_ACCOUNT }}
           CF_KV: ${{ secrets.CF_KV }}
         run: |
           set -e
           URL=""
-          for attempt in 1 2 3; do
+          if [ -n "$NGROK_TOKEN" ] && [ -n "$NGROK_DOMAIN" ]; then
+            echo "trying ngrok static domain $NGROK_DOMAIN"
+            pkill -f 'ngrok http' 2>/dev/null || true
+            nohup ngrok http 8801 --url="https://$NGROK_DOMAIN" --authtoken="$NGROK_TOKEN" --log=stdout > ngrok.log 2>&1 &
+            for i in $(seq 1 25); do
+              if curl -fsS -m 8 "https://$NGROK_DOMAIN/health" >/dev/null 2>&1; then
+                URL="https://$NGROK_DOMAIN"
+                break
+              fi
+              sleep 2
+            done
+            if [ -n "$URL" ]; then echo "ngrok ok: $URL"; else echo "ngrok failed"; tail -15 ngrok.log || true; fi
+          fi
+          if [ -z "$URL" ]; then
+            for attempt in 1 2 3; do
             echo "tunnel attempt $attempt"
             pkill -f 'cloudflared tunnel' 2>/dev/null || true
             sleep 2
@@ -100,8 +122,9 @@ jobs:
               echo "tunnel url not reachable, retrying"
               URL=""
             fi
-            [ -z "$URL" ] && tail -12 cf.log
+            [ -z "$URL" ] && tail -12 cf.log || true
           done
+          fi
           if [ -z "$URL" ]; then
             echo "cloudflared failed, trying localhost.run"
             ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 \
