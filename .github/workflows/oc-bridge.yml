@@ -1,0 +1,134 @@
+name: oc-relay
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: oc-relay
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install opencode + cloudflared
+        run: |
+          set -e
+          npm i -g opencode-ai@latest --silent
+          opencode --version || true
+          curl -fsSL -o /usr/local/bin/cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /usr/local/bin/cloudflared
+          cloudflared --version
+
+      - name: Start bridge
+        env:
+          OC_TOKEN: ${{ secrets.OC_TOKEN }}
+        run: |
+          set -e
+          mkdir -p work
+          OPENCODE_CWD="$PWD/work" \
+          OC_TOKEN="$OC_TOKEN" \
+          PORT=8801 \
+          OC_TIMEOUT_MS=300000 \
+          OPENCODE_DISABLE_TELEMETRY=1 \
+          nohup node tools/oc-bridge.js > bridge.log 2>&1 &
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8801/health >/dev/null 2>&1; then
+              echo "bridge up"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "bridge failed to start"
+          tail -60 bridge.log
+          exit 1
+
+      - name: Open tunnel
+        run: |
+          set -e
+          nohup cloudflared tunnel --url http://127.0.0.1:8801 --no-autoupdate > cf.log 2>&1 &
+          URL=""
+          for i in $(seq 1 40); do
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' cf.log | head -1 || true)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
+          if [ -z "$URL" ]; then
+            echo "cloudflared failed, trying localhost.run"
+            ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 \
+              -R 80:localhost:8801 nokey@localhost.run > lhr.log 2>&1 &
+            for i in $(seq 1 30); do
+              URL=$(grep -oE 'https://[a-z0-9-]+\.lhr\.life' lhr.log | head -1 || true)
+              [ -n "$URL" ] && break
+              sleep 2
+            done
+          fi
+          if [ -z "$URL" ]; then
+            echo "no tunnel"
+            tail -40 cf.log
+            exit 1
+          fi
+          echo "BASE_URL=$URL/v1" >> "$GITHUB_ENV"
+          {
+            echo "### oc-relay ready"
+            echo ""
+            echo '```'
+            echo "$URL/v1"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "URL=$URL/v1"
+
+      - name: Notify telegram
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+        run: |
+          if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT" ]; then
+            echo "telegram secrets not set, skipping"
+            exit 0
+          fi
+          curl -s -X POST "https://api.telegram.org/bot$TG_TOKEN/sendMessage" \
+            --data-urlencode "chat_id=$TG_CHAT" \
+            --data-urlencode "text=oc-relay: $BASE_URL" >/dev/null
+
+      - name: Keep alive
+        run: |
+          for i in $(seq 1 115); do
+            sleep 180
+            if ! curl -fsS http://127.0.0.1:8801/health >/dev/null 2>&1; then
+              echo "bridge died at cycle $i"
+              tail -80 bridge.log
+              exit 1
+            fi
+            echo "alive $i/115"
+          done
+
+      - name: Redispatch next run
+        if: always()
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          if [ -z "$GH_PAT" ]; then
+            echo "GH_PAT not set, relying on cron"
+            exit 0
+          fi
+          curl -s -X POST \
+            -H "Authorization: Bearer $GH_PAT" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/oc-bridge.yml/dispatches" \
+            -d '{"ref":"main"}' >/dev/null
+          echo "next run dispatched"
