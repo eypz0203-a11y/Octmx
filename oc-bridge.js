@@ -223,9 +223,10 @@ function runCli(opts) {
 function enqueue(key, fn) {
   const prev = STATE.queues.get(key) || Promise.resolve();
   const next = prev.then(fn, fn);
-  STATE.queues.set(key, next.catch(() => {}));
-  next.finally(() => {
-    if (STATE.queues.get(key) === next) STATE.queues.delete(key);
+  const tracked = next.catch(() => {});
+  STATE.queues.set(key, tracked);
+  tracked.finally(() => {
+    if (STATE.queues.get(key) === tracked) STATE.queues.delete(key);
   });
   return next;
 }
@@ -366,7 +367,7 @@ function handle(req, res) {
         }) + '\n\n');
       }
 
-      req.on('close', () => { if (!res.writableEnded) ac.abort(); });
+      res.on('close', () => { if (!res.writableEnded) ac.abort(); });
 
       enqueue(key, async () => {
         const r = await runCli({
