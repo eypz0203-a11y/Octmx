@@ -68,6 +68,9 @@ jobs:
           NGROK_TOKEN: ${{ secrets.NGROK_TOKEN }}
           NGROK_DOMAIN: ${{ secrets.NGROK_DOMAIN }}
           USE_NGROK: ${{ secrets.USE_NGROK }}
+          CF_TOKEN: ${{ secrets.CF_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CF_ACCOUNT }}
+          CF_KV: ${{ secrets.CF_KV }}
         run: |
           set -e
           URL=""
@@ -107,6 +110,12 @@ jobs:
             exit 1
           fi
           echo "BASE_URL=$URL/v1" >> "$GITHUB_ENV"
+          if [ -n "$CF_TOKEN" ] && [ -n "$CF_ACCOUNT" ] && [ -n "$CF_KV" ]; then
+            curl -s -X PUT "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/storage/kv/namespaces/$CF_KV/values/url" \
+              -H "Authorization: Bearer $CF_TOKEN" -H "Content-Type: text/plain" --data "$URL" \
+              | head -c 200
+            echo "kv updated"
+          fi
           export U="$URL/v1"
           node -e '
           const url = process.env.U;
