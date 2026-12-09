@@ -1,17 +1,20 @@
 #!/usr/bin/env node
-// oc-bridge — OpenAI-compatible shim over the OpenCode CLI.
+// oc-bridge — OpenAI-compatible shim over OpenCode.
 //
-//   OPENCODE_BIN=opencode PORT=8801 node oc-bridge.js
+// Primary path: persistent `opencode serve` daemon + /event SSE (real token streaming).
+// Fallback path: `opencode run --format json` (works without the daemon).
 //
 // Env:
 //   PORT             listen port (default 8801)
 //   HOST             bind address (default 0.0.0.0)
 //   OPENCODE_BIN     path to the opencode binary (default: opencode)
 //   OPENCODE_MODEL   default model id (default: opencode/big-pickle)
-//   OPENCODE_CWD     project dir the CLI runs in (default: cwd)
+//   OPENCODE_CWD     project dir (default: cwd)
 //   OC_TIMEOUT_MS    per-request timeout (default 300000)
-//   OC_TOKEN         optional shared secret; when set, require Authorization: Bearer <token>
-//   OC_SESSION_FILE  where the conversation->session map is persisted
+//   OC_TOKEN         optional shared secret; require Authorization: Bearer <token>
+//   OC_SESSION_FILE  conversation->session map
+//   OC_SERVE_PORT    daemon port (default 4097)
+//   OC_NO_SERVER     set to 1 to force the CLI fallback
 
 const http = require('http');
 const fs = require('fs');
@@ -27,6 +30,9 @@ const CWD = process.env.OPENCODE_CWD || process.cwd();
 const TIMEOUT = Number(process.env.OC_TIMEOUT_MS || 300000);
 const TOKEN = process.env.OC_TOKEN || '';
 const SESSION_FILE = process.env.OC_SESSION_FILE || path.join(CWD, '.oc-sessions.json');
+const SERVE_PORT = Number(process.env.OC_SERVE_PORT || 4097);
+const NO_SERVER = process.env.OC_NO_SERVER === '1';
+const SERVE_BASE = 'http://127.0.0.1:' + SERVE_PORT;
 
 let CHILD_ENV = {};
 try {
@@ -51,12 +57,14 @@ const IDENTITY = [
 // ---------------------------------------------------------------- state
 
 const STATE = {
-  sessions: {},     // key -> { sid, sent, model, updated }
-  queues: new Map(), // key -> promise chain
+  sessions: {},       // convKey -> { sid, sent, model, updated }
+  queues: new Map(),
+  handlers: new Map(), // sessionID -> { onDelta, onDone, onError }
   started: Date.now(),
   runs: 0,
   errors: [],
-  last: null
+  last: null,
+  server: { ready: false, pid: 0, restarts: 0, lastError: '' }
 };
 
 function loadSessions() {
@@ -88,7 +96,6 @@ function textOf(m) {
   return '';
 }
 
-// Stable conversation key: system + first user turn (+ optional explicit client key).
 function convKey(body, msgs) {
   const explicit = body.session_id || body.conversation_id || body.user;
   if (explicit) return 'x:' + String(explicit).slice(0, 120);
@@ -99,17 +106,24 @@ function convKey(body, msgs) {
   return 'h:' + crypto.createHash('sha1').update(seed).digest('hex').slice(0, 24);
 }
 
-// Build only the not-yet-sent tail of the conversation.
+function lastUserText(msgs) {
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (String(msgs[i].role) === 'user') {
+      const t = textOf(msgs[i]);
+      if (t.trim()) return t;
+    }
+  }
+  return '';
+}
+
 function buildTail(msgs, alreadySent) {
   const out = [];
-  let i = 0;
   let sent = 0;
-  for (; i < msgs.length; i++) {
+  for (let i = 0; i < msgs.length; i++) {
     const m = msgs[i];
     const role = String(m.role || 'user');
-    if (role === 'system') { sent++; continue; }
     const t = textOf(m);
-    if (!t) { sent++; continue; }
+    if (role === 'system' || !t) { sent++; continue; }
     if (sent < alreadySent) { sent++; continue; }
     out.push({ role, text: t });
     sent++;
@@ -128,7 +142,224 @@ function renderTail(tail, includeIdentity) {
   return includeIdentity ? IDENTITY + '\n\n---\n\n' + body : body;
 }
 
-// ---------------------------------------------------------------- cli
+function splitModel(model) {
+  const s = String(model || DEFAULT_MODEL);
+  const i = s.indexOf('/');
+  if (i < 0) return { providerID: 'opencode', modelID: s };
+  return { providerID: s.slice(0, i), modelID: s.slice(i + 1) };
+}
+
+// ---------------------------------------------------------------- daemon
+
+let serveChild = null;
+
+function startServer() {
+  if (NO_SERVER) return;
+  try {
+    serveChild = spawn(BIN, ['serve', '--port', String(SERVE_PORT), '--hostname', '127.0.0.1'], {
+      cwd: CWD,
+      env: Object.assign({}, process.env, CHILD_ENV, {
+        NO_COLOR: '1', CI: '1', FORCE_COLOR: '0', OPENCODE_DISABLE_TELEMETRY: '1'
+      }),
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    STATE.server.pid = serveChild.pid || 0;
+    serveChild.stdout.on('data', () => {});
+    serveChild.stderr.on('data', (d) => { STATE.server.lastError = stripAnsi(d).slice(-500); });
+    serveChild.on('exit', (code) => {
+      STATE.server.ready = false;
+      if (STATE.server.restarts < 8) {
+        STATE.server.restarts++;
+        setTimeout(startServer, 2000);
+      }
+    });
+    waitHealthy(0);
+  } catch (e) {
+    STATE.server.lastError = String(e && e.message);
+  }
+}
+
+async function waitHealthy(n) {
+  if (n > 120) return;
+  try {
+    const r = await fetch(SERVE_BASE + '/global/health', { signal: AbortSignal.timeout(2000) });
+    if (r.ok) {
+      STATE.server.ready = true;
+      connectEvents();
+      return;
+    }
+  } catch (_) {}
+  setTimeout(() => waitHealthy(n + 1), 500);
+}
+
+// ---------------------------------------------------------------- events
+
+function extractDelta(ev) {
+  const seen = new Set();
+  const walk = (o, depth) => {
+    if (!o || typeof o !== 'object' || depth > 6 || seen.has(o)) return null;
+    seen.add(o);
+    if (typeof o.delta === 'string') return o.delta;
+    if (typeof o.textDelta === 'string') return o.textDelta;
+    if (o.delta && typeof o.delta === 'object') {
+      const d = walk(o.delta, depth + 1);
+      if (d !== null) return d;
+    }
+    for (const k of ['properties', 'part', 'info', 'message']) {
+      if (o[k]) { const d = walk(o[k], depth + 1); if (d !== null) return d; }
+    }
+    return null;
+  };
+  const d = walk(ev, 0);
+  return typeof d === 'string' ? d : null;
+}
+
+function evSessionID(ev) {
+  const p = ev && (ev.properties || ev);
+  const s = p && (p.sessionID || (p.part && p.part.sessionID) || (p.info && p.info.sessionID));
+  return s ? String(s) : '';
+}
+
+function evTokens(ev) {
+  const p = ev && (ev.properties || ev);
+  const info = p && (p.info || p.part || p);
+  const t = info && info.tokens;
+  if (!t) return null;
+  return { input: t.input || 0, output: t.output || 0, total: t.total || 0 };
+}
+
+let evAbort = null;
+
+async function connectEvents() {
+  if (evAbort) { try { evAbort.abort(); } catch (_) {} }
+  evAbort = new AbortController();
+  try {
+    const r = await fetch(SERVE_BASE + '/event', {
+      signal: evAbort.signal,
+      headers: { Accept: 'text/event-stream' }
+    });
+    if (!r.ok || !r.body) throw new Error('event stream ' + r.status);
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) >= 0) {
+        const chunk = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        for (const line of chunk.split('\n')) {
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload) continue;
+          let ev;
+          try { ev = JSON.parse(payload); } catch (_) { continue; }
+          dispatchEvent(ev);
+        }
+      }
+    }
+  } catch (e) {
+    if (evAbort.signal.aborted) return;
+    STATE.server.lastError = 'events: ' + String(e && e.message);
+  }
+  setTimeout(() => { if (STATE.server.ready) connectEvents(); }, 1500);
+}
+
+function dispatchEvent(ev) {
+  const sid = evSessionID(ev);
+  if (!sid) return;
+  const h = STATE.handlers.get(sid);
+  if (!h) return;
+  const type = String(ev.type || '');
+
+  if (type === 'message.part.delta') {
+    const d = extractDelta(ev);
+    if (d) h.onDelta(d);
+    return;
+  }
+  if (type === 'message.updated') {
+    const t = evTokens(ev);
+    if (t) h.onTokens(t);
+    return;
+  }
+  if (type === 'session.idle') {
+    STATE.handlers.delete(sid);
+    h.onDone('');
+    return;
+  }
+  if (type === 'session.error' || type === 'error') {
+    const p = ev.properties || {};
+    const msg = p.message || (p.error && (p.error.message || p.error.name)) || 'upstream error';
+    STATE.handlers.delete(sid);
+    h.onDone(String(msg));
+  }
+}
+
+// ---------------------------------------------------------------- server run
+
+async function api(pathname, opts) {
+  const r = await fetch(SERVE_BASE + pathname, Object.assign({
+    headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(30000)
+  }, opts || {}));
+  const txt = await r.text();
+  let j = null;
+  try { j = txt ? JSON.parse(txt) : null; } catch (_) { j = { raw: txt }; }
+  if (!r.ok) throw new Error('api ' + pathname + ' -> ' + r.status + ' ' + txt.slice(0, 200));
+  return j;
+}
+
+async function createSession(title) {
+  const j = await api('/session', { method: 'POST', body: JSON.stringify({ title: String(title || 'chat').slice(0, 60) }) });
+  const id = j && (j.id || j.sessionID);
+  if (!id) throw new Error('no session id');
+  return id;
+}
+
+function runServer(opts) {
+  const { model, sessionID, text, onDelta, signal } = opts;
+  const { providerID, modelID } = splitModel(model);
+  return new Promise((resolve) => {
+    let done = false;
+    let tokens = null;
+    let chars = 0;
+
+    const finish = (err) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      STATE.handlers.delete(sessionID);
+      resolve({ ok: !err, error: err || '', text: '', sid: sessionID, tokens, finish: 'stop', streamed: chars });
+    };
+
+    const timer = setTimeout(() => { finish('upstream timeout'); }, TIMEOUT);
+
+    if (signal) {
+      const onAbort = () => finish('client aborted');
+      if (signal.aborted) return finish('client aborted');
+      signal.addEventListener('abort', onAbort);
+    }
+
+    STATE.handlers.set(sessionID, {
+      onDelta: (d) => { chars += d.length; onDelta(d); },
+      onTokens: (t) => { tokens = t; },
+      onDone: (err) => finish(err)
+    });
+
+    api('/session/' + sessionID + '/prompt_async', {
+      method: 'POST',
+      body: JSON.stringify({
+        model: { providerID, modelID },
+        agent: 'relay',
+        parts: [{ type: 'text', text }]
+      })
+    }).catch((e) => finish(String(e && e.message || e)));
+  });
+}
+
+// ---------------------------------------------------------------- cli fallback
 
 function runCli(opts) {
   const { model, prompt, sid, onText, signal } = opts;
@@ -143,7 +374,6 @@ function runCli(opts) {
     let sidOut = sid || '';
     let text = '';
     let tokens = null;
-    let finish = 'stop';
 
     const child = spawn(BIN, args, {
       cwd: CWD,
@@ -153,47 +383,37 @@ function runCli(opts) {
       stdio: ['ignore', 'pipe', 'pipe']
     });
 
-    const finishUp = (err) => {
+    const finish = (err) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      resolve({ ok: !err, error: err || '', text, sid: sidOut, tokens, finish, stderr: stripAnsi(stderr) });
+      resolve({ ok: !err, error: err || '', text, sid: sidOut, tokens, finish: 'stop' });
     };
 
     const timer = setTimeout(() => {
       try { child.kill('SIGKILL'); } catch (_) {}
-      finishUp('opencode timed out after ' + TIMEOUT + 'ms');
+      finish('opencode timed out after ' + TIMEOUT + 'ms');
     }, TIMEOUT);
 
     if (signal) {
-      if (signal.aborted) { try { child.kill('SIGKILL'); } catch (_) {} return finishUp('client aborted'); }
-      signal.addEventListener('abort', () => { try { child.kill('SIGKILL'); } catch (_) {} finishUp('client aborted'); });
+      if (signal.aborted) { try { child.kill('SIGKILL'); } catch (_) {} return finish('client aborted'); }
+      signal.addEventListener('abort', () => { try { child.kill('SIGKILL'); } catch (_) {} finish('client aborted'); });
     }
 
     const handleLine = (line) => {
       const s = line.trim();
       if (!s) return;
       let ev;
-      try { ev = JSON.parse(s); } catch (_) {
-        // non-JSON noise: keep as plain text only if nothing structured arrived yet
-        return;
-      }
-      if (ev.sessionID && !sidOut) { sidOut = ev.sessionID; }
+      try { ev = JSON.parse(s); } catch (_) { return; }
+      if (ev.sessionID && !sidOut) sidOut = ev.sessionID;
       const p = ev.part;
       if (!p) return;
       if (p.sessionID && !sidOut) sidOut = p.sessionID;
-
-      if (ev.type === 'text' && typeof p.text === 'string') {
-        const delta = p.text;
-        if (delta) {
-          text += delta;
-          if (onText) { try { onText(delta); } catch (_) {} }
-        }
-      } else if (ev.type === 'step_finish') {
-        if (p.tokens) tokens = p.tokens;
-        if (p.reason === 'length') finish = 'length';
-      } else if (ev.type === 'error') {
-        stderr += '\n' + JSON.stringify(p).slice(0, 400);
+      if (ev.type === 'text' && typeof p.text === 'string' && p.text) {
+        text += p.text;
+        if (onText) { try { onText(p.text); } catch (_) {} }
+      } else if (ev.type === 'step_finish' && p.tokens) {
+        tokens = p.tokens;
       }
     };
 
@@ -201,33 +421,28 @@ function runCli(opts) {
       buf += d.toString('utf8');
       let idx;
       while ((idx = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, idx);
+        handleLine(buf.slice(0, idx));
         buf = buf.slice(idx + 1);
-        handleLine(line);
       }
     });
     child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
-    child.on('error', (e) => finishUp('spawn failed: ' + e.message));
+    child.on('error', (e) => finish('spawn failed: ' + e.message));
     child.on('close', (code) => {
       if (buf.trim()) handleLine(buf);
-      if (code !== 0 && !text) {
-        finishUp('opencode exited ' + code + ': ' + stripAnsi(stderr).trim().slice(0, 600));
-        return;
-      }
-      finishUp('');
+      if (code !== 0 && !text) return finish('opencode exited ' + code + ': ' + stripAnsi(stderr).trim().slice(0, 400));
+      finish('');
     });
   });
 }
 
-// serialize work per conversation so two runs never share a session at once
+// ---------------------------------------------------------------- queue
+
 function enqueue(key, fn) {
   const prev = STATE.queues.get(key) || Promise.resolve();
   const next = prev.then(fn, fn);
   const tracked = next.catch(() => {});
   STATE.queues.set(key, tracked);
-  tracked.finally(() => {
-    if (STATE.queues.get(key) === tracked) STATE.queues.delete(key);
-  });
+  tracked.finally(() => { if (STATE.queues.get(key) === tracked) STATE.queues.delete(key); });
   return next;
 }
 
@@ -286,6 +501,8 @@ function handle(req, res) {
       up: Math.round((Date.now() - STATE.started) / 1000),
       runs: STATE.runs,
       sessions: Object.keys(STATE.sessions).length,
+      mode: STATE.server.ready ? 'server' : 'cli',
+      server: STATE.server,
       last: STATE.last,
       errors: STATE.errors.slice(-3)
     });
@@ -297,6 +514,9 @@ function handle(req, res) {
       runs: STATE.runs,
       sessions: Object.keys(STATE.sessions).length,
       queues: STATE.queues.size,
+      handlers: STATE.handlers.size,
+      mode: STATE.server.ready ? 'server' : 'cli',
+      server: STATE.server,
       last: STATE.last,
       errors: STATE.errors.slice(-5)
     });
@@ -336,27 +556,20 @@ function handle(req, res) {
 
       const key = convKey(body, msgs);
       const rec = STATE.sessions[key] || null;
-      const tail = buildTail(msgs, rec ? rec.sent : 0);
-
-      if (!tail.length) {
-        sendJson(res, 400, { error: { type: 'InvalidRequest', message: 'No new user message' } });
-        return;
-      }
-
-      const prompt = renderTail(tail, !rec);
-      if (!prompt.trim()) {
-        sendJson(res, 400, { error: { type: 'InvalidRequest', message: 'Empty prompt' } });
+      const lastUser = lastUserText(msgs);
+      if (!lastUser.trim()) {
+        sendJson(res, 400, { error: { type: 'InvalidRequest', message: 'No user message' } });
         return;
       }
 
       const started = Date.now();
       const id = 'chatcmpl-' + started.toString(36);
       const created = Math.floor(started / 1000);
-
       const wantStream = !!body.stream;
       const wantUsageChunk = !!(body.stream_options && body.stream_options.include_usage);
       const ac = new AbortController();
       let sseOpen = false;
+      let acc = '';
 
       if (wantStream) {
         sseHead(res);
@@ -369,25 +582,52 @@ function handle(req, res) {
 
       res.on('close', () => { if (!res.writableEnded) ac.abort(); });
 
+      const pushDelta = (d) => {
+        acc += d;
+        if (!sseOpen || res.writableEnded) return;
+        res.write('data: ' + JSON.stringify({
+          id, object: 'chat.completion.chunk', created, model,
+          choices: [{ index: 0, delta: { content: d }, finish_reason: null }]
+        }) + '\n\n');
+      };
+
       enqueue(key, async () => {
-        const r = await runCli({
-          model,
-          prompt,
-          sid: rec ? rec.sid : '',
-          signal: ac.signal,
-          onText: (delta) => {
-            if (!sseOpen || res.writableEnded) return;
-            res.write('data: ' + JSON.stringify({
-              id, object: 'chat.completion.chunk', created, model,
-              choices: [{ index: 0, delta: { content: delta }, finish_reason: null }]
-            }) + '\n\n');
+        let r;
+        const useServer = STATE.server.ready;
+
+        if (useServer) {
+          let sid = rec ? rec.sid : '';
+          if (!sid) {
+            try { sid = await createSession(lastUser.slice(0, 50)); }
+            catch (e) { sid = ''; }
           }
-        });
+          if (sid) {
+            r = await runServer({ model, sessionID: sid, text: lastUser, onDelta: pushDelta, signal: ac.signal });
+            if (!r.ok && !acc) {
+              // session may be stale — retry once with a fresh one
+              try {
+                const sid2 = await createSession(lastUser.slice(0, 50));
+                r = await runServer({ model, sessionID: sid2, text: lastUser, onDelta: pushDelta, signal: ac.signal });
+                if (r.ok) r.sid = sid2;
+              } catch (_) {}
+            }
+          } else {
+            r = { ok: false, error: 'session create failed' };
+          }
+        }
+
+        if (!r || (!r.ok && !acc)) {
+          const tail = buildTail(msgs, rec ? rec.sent : 0);
+          const prompt = renderTail(tail.length ? tail : [{ role: 'user', text: lastUser }], !rec);
+          const c = await runCli({ model, prompt, sid: rec ? rec.sid : '', onText: pushDelta, signal: ac.signal });
+          if (c.ok) { c.text = acc || c.text; r = c; }
+          else if (!r) r = c;
+        }
 
         STATE.runs++;
         STATE.last = {
-          model, key, ms: Date.now() - started, ok: r.ok,
-          chars: r.text.length, sid: r.sid, error: r.error || ''
+          model, key, ms: Date.now() - started, ok: r.ok, mode: useServer ? 'server' : 'cli',
+          chars: acc.length, sid: r.sid, error: r.error || ''
         };
         if (!r.ok) {
           STATE.errors.push({ t: Date.now(), msg: r.error });
@@ -395,56 +635,48 @@ function handle(req, res) {
         }
 
         if (r.ok && r.sid) {
-          STATE.sessions[key] = {
-            sid: r.sid,
-            sent: msgs.length,
-            model,
-            updated: Date.now()
-          };
+          STATE.sessions[key] = { sid: r.sid, sent: msgs.length, model, updated: Date.now() };
           saveSessions();
         }
 
-        const tokens = r.tokens || {};
+        const t = r.tokens || {};
         const usage = {
-          prompt_tokens: Number(tokens.input || Math.ceil(prompt.length / 4)),
-          completion_tokens: Number(tokens.output || Math.ceil(r.text.length / 4)),
-          total_tokens: Number(tokens.total || Math.ceil((prompt.length + r.text.length) / 4))
+          prompt_tokens: Number(t.input || Math.ceil(lastUser.length / 4)),
+          completion_tokens: Number(t.output || Math.ceil(acc.length / 4)),
+          total_tokens: Number(t.total || Math.ceil((lastUser.length + acc.length) / 4))
         };
 
         if (sseOpen) {
           if (res.writableEnded) return;
-          if (!r.ok) {
+          if (!r.ok && !acc) {
             res.write('data: ' + JSON.stringify({
               id, object: 'chat.completion.chunk', created, model,
-              choices: [{ index: 0, delta: { content: '\n[error] ' + r.error }, finish_reason: 'stop' }]
+              choices: [{ index: 0, delta: { content: '[error] ' + r.error }, finish_reason: 'stop' }]
             }) + '\n\n');
           }
           res.write('data: ' + JSON.stringify({
             id, object: 'chat.completion.chunk', created, model,
-            choices: [{ index: 0, delta: {}, finish_reason: r.finish || 'stop' }]
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }]
           }) + '\n\n');
           if (wantUsageChunk) {
-            res.write('data: ' + JSON.stringify({
-              id, object: 'chat.completion.chunk', created, model,
-              choices: [], usage
-            }) + '\n\n');
+            res.write('data: ' + JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [], usage }) + '\n\n');
           }
           res.write('data: [DONE]\n\n');
           res.end();
           return;
         }
 
-        if (!r.ok) {
+        if (!r.ok && !acc) {
           sendJson(res, 502, { error: { type: 'UpstreamError', message: r.error } });
           return;
         }
         sendJson(res, 200, {
           id, object: 'chat.completion', created, model,
-          choices: [{ index: 0, message: { role: 'assistant', content: r.text }, finish_reason: r.finish || 'stop' }],
+          choices: [{ index: 0, message: { role: 'assistant', content: acc }, finish_reason: 'stop' }],
           usage
         });
       }).catch((e) => {
-        const msg = String(e && e.message || e);
+        const msg = String((e && e.message) || e);
         STATE.errors.push({ t: Date.now(), msg });
         if (sseOpen && !res.writableEnded) { try { res.end(); } catch (_) {} return; }
         try { sendJson(res, 500, { error: { type: 'BridgeError', message: msg } }); } catch (_) {}
@@ -457,6 +689,7 @@ function handle(req, res) {
 }
 
 loadSessions();
+startServer();
 
 const server = http.createServer((req, res) => {
   try {
@@ -472,6 +705,6 @@ server.requestTimeout = 0;
 server.keepAliveTimeout = 120000;
 
 server.listen(PORT, HOST, () => {
-  console.log('oc-bridge on http://' + HOST + ':' + PORT + '/v1  model=' + DEFAULT_MODEL + '  bin=' + BIN);
-  console.log('sessions: ' + Object.keys(STATE.sessions).length + '  file=' + SESSION_FILE);
+  console.log('oc-bridge on http://' + HOST + ':' + PORT + '/v1  model=' + DEFAULT_MODEL);
+  console.log('daemon: ' + (NO_SERVER ? 'disabled' : SERVE_BASE) + '  sessions=' + Object.keys(STATE.sessions).length);
 });
