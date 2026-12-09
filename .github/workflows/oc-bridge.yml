@@ -24,7 +24,7 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install opencode + cloudflared
+      - name: Install opencode + cloudflared + ngrok
         run: |
           set -e
           npm i -g opencode-ai@latest --silent
@@ -33,6 +33,10 @@ jobs:
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x /usr/local/bin/cloudflared
           cloudflared --version
+          curl -fsSL -o ngrok.tgz https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz
+          tar xzf ngrok.tgz -C /usr/local/bin
+          chmod +x /usr/local/bin/ngrok
+          ngrok --version
 
       - name: Start bridge
         env:
@@ -61,15 +65,31 @@ jobs:
       - name: Open tunnel
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NGROK_TOKEN: ${{ secrets.NGROK_TOKEN }}
+          NGROK_DOMAIN: ${{ secrets.NGROK_DOMAIN }}
         run: |
           set -e
-          nohup cloudflared tunnel --url http://127.0.0.1:8801 --no-autoupdate > cf.log 2>&1 &
           URL=""
-          for i in $(seq 1 40); do
-            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' cf.log | head -1 || true)
-            [ -n "$URL" ] && break
-            sleep 2
-          done
+          if [ -n "$NGROK_TOKEN" ] && [ -n "$NGROK_DOMAIN" ]; then
+            echo "using ngrok static domain $NGROK_DOMAIN"
+            nohup ngrok http 8801 --url="https://$NGROK_DOMAIN" --authtoken="$NGROK_TOKEN" --log=stdout > ngrok.log 2>&1 &
+            for i in $(seq 1 30); do
+              if curl -fsS -m 10 "https://$NGROK_DOMAIN/health" >/dev/null 2>&1; then
+                URL="https://$NGROK_DOMAIN"
+                break
+              fi
+              sleep 2
+            done
+            if [ -z "$URL" ]; then echo "ngrok failed"; tail -30 ngrok.log || true; fi
+          fi
+          if [ -z "$URL" ]; then
+            nohup cloudflared tunnel --url http://127.0.0.1:8801 --no-autoupdate > cf.log 2>&1 &
+            for i in $(seq 1 40); do
+              URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' cf.log | head -1 || true)
+              [ -n "$URL" ] && break
+              sleep 2
+            done
+          fi
           if [ -z "$URL" ]; then
             echo "cloudflared failed, trying localhost.run"
             ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 \
