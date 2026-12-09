@@ -110,11 +110,14 @@ jobs:
             exit 1
           fi
           echo "BASE_URL=$URL/v1" >> "$GITHUB_ENV"
+          echo "cf_token_len=${#CF_TOKEN} cf_acc_len=${#CF_ACCOUNT} cf_kv_len=${#CF_KV}"
           if [ -n "$CF_TOKEN" ] && [ -n "$CF_ACCOUNT" ] && [ -n "$CF_KV" ]; then
-            curl -s -X PUT "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/storage/kv/namespaces/$CF_KV/values/url" \
-              -H "Authorization: Bearer $CF_TOKEN" -H "Content-Type: text/plain" --data "$URL" \
-              | head -c 200
-            echo "kv updated"
+            code=$(curl -s -m 15 -o /dev/null -w '%{http_code}' -X PUT \
+              "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/storage/kv/namespaces/$CF_KV/values/url" \
+              -H "Authorization: Bearer $CF_TOKEN" -H "Content-Type: text/plain" --data "$URL" || echo 000)
+            echo "kv write http=$code"
+          else
+            echo "kv skipped: missing secret"
           fi
           export U="$URL/v1"
           node -e '
