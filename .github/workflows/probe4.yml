@@ -41,7 +41,7 @@ jobs:
             -H 'Content-Type: application/json' \
             -d '{"model":{"providerID":"opencode","modelID":"big-pickle"},"agent":"relay","parts":[{"type":"text","text":"Count 1 to 30 separated by spaces."}]}' | head -c 400 >> $O
           echo >> $O
-          wait
+          sleep 42
           echo "--- event lines ---" >> $O
           wc -l < /tmp/ev.txt >> $O
           echo "--- event types ---" >> $O
