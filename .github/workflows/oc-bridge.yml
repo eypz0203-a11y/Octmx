@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   relay:
@@ -83,6 +83,22 @@ jobs:
             exit 1
           fi
           echo "BASE_URL=$URL/v1" >> "$GITHUB_ENV"
+          export U="$URL/v1"
+          node -e '
+          const url = process.env.U;
+          const t = process.env.GITHUB_TOKEN;
+          const repo = process.env.GITHUB_REPOSITORY;
+          (async () => {
+            const api = "https://api.github.com/repos/" + repo + "/contents/url.txt";
+            const h = { Authorization: "Bearer " + t, Accept: "application/vnd.github+json", "User-Agent": "relay" };
+            let sha;
+            try { const r = await fetch(api, { headers: h }); if (r.ok) sha = (await r.json()).sha; } catch {}
+            const body = { message: "relay url", content: Buffer.from(url).toString("base64"), branch: "main" };
+            if (sha) body.sha = sha;
+            const r = await fetch(api, { method: "PUT", headers: { ...h, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+            console.log("url.txt ->", r.status);
+          })();
+          '
           {
             echo "### oc-relay ready"
             echo ""
