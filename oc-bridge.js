@@ -60,6 +60,8 @@ const STATE = {
   sessions: {},       // convKey -> { sid, sent, model, updated }
   queues: new Map(),
   handlers: new Map(), // sessionID -> { onDelta, onDone, onError }
+  partTypes: new Map(),
+  partBuf: new Map(),
   started: Date.now(),
   runs: 0,
   errors: [],
@@ -214,6 +216,12 @@ function extractDelta(ev) {
   return typeof d === 'string' ? d : null;
 }
 
+function extractPartID(ev) {
+  const p = (ev && (ev.properties || ev)) || {};
+  const cand = p.partID || p.partId || p.part_id || (p.part && p.part.id) || p.id;
+  return cand ? String(cand) : '';
+}
+
 function evSessionID(ev) {
   const p = ev && (ev.properties || ev);
   const s = p && (p.sessionID || (p.part && p.part.sessionID) || (p.info && p.info.sessionID));
@@ -273,25 +281,51 @@ function dispatchEvent(ev) {
   const h = STATE.handlers.get(sid);
   if (!h) return;
   const type = String(ev.type || '');
+  const props = ev.properties || {};
+  const part = props.part || null;
 
-  if (type === 'message.part.delta') {
-    const d = extractDelta(ev);
-    if (d) h.onDelta(d);
+  if (type === 'message.part.updated' && part && part.id) {
+    const pid = String(part.id);
+    STATE.partTypes.set(pid, String(part.type || ''));
+    if (part.type === 'text' && typeof part.text === 'string' && part.text.length) {
+      const prev = STATE.partBuf.get(pid) || '';
+      if (part.text.length > prev.length && part.text.startsWith(prev)) {
+        const rest = part.text.slice(prev.length);
+        STATE.partBuf.set(pid, part.text);
+        if (rest) h.onDelta(rest);
+      } else if (!prev.length) {
+        STATE.partBuf.set(pid, part.text);
+        h.onDelta(part.text);
+      }
+    }
     return;
   }
+
+  if (type === 'message.part.delta') {
+    const pid = extractPartID(ev);
+    const ptype = pid ? STATE.partTypes.get(pid) : '';
+    if (ptype === 'reasoning' || ptype === 'step-start' || ptype === 'step-finish') return;
+    const d = extractDelta(ev);
+    if (!d) return;
+    if (pid) STATE.partBuf.set(pid, (STATE.partBuf.get(pid) || '') + d);
+    h.onDelta(d);
+    return;
+  }
+
   if (type === 'message.updated') {
     const t = evTokens(ev);
     if (t) h.onTokens(t);
     return;
   }
+
   if (type === 'session.idle') {
     STATE.handlers.delete(sid);
     h.onDone('');
     return;
   }
+
   if (type === 'session.error' || type === 'error') {
-    const p = ev.properties || {};
-    const msg = p.message || (p.error && (p.error.message || p.error.name)) || 'upstream error';
+    const msg = props.message || (props.error && (props.error.message || props.error.name)) || 'upstream error';
     STATE.handlers.delete(sid);
     h.onDone(String(msg));
   }
@@ -331,6 +365,8 @@ function runServer(opts) {
       done = true;
       clearTimeout(timer);
       STATE.handlers.delete(sessionID);
+      STATE.partTypes.clear();
+      STATE.partBuf.clear();
       resolve({ ok: !err, error: err || '', text: '', sid: sessionID, tokens, finish: 'stop', streamed: chars });
     };
 
