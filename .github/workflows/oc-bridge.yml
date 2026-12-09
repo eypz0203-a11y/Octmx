@@ -81,11 +81,26 @@ jobs:
         run: |
           set -e
           URL=""
-          nohup cloudflared tunnel --url http://127.0.0.1:8801 --no-autoupdate > cf.log 2>&1 &
-          for i in $(seq 1 45); do
-            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' cf.log | head -1 || true)
-            [ -n "$URL" ] && break
+          for attempt in 1 2 3; do
+            echo "tunnel attempt $attempt"
+            pkill -f 'cloudflared tunnel' 2>/dev/null || true
             sleep 2
+            nohup cloudflared tunnel --url http://127.0.0.1:8801 --no-autoupdate > cf.log 2>&1 &
+            for i in $(seq 1 40); do
+              URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' cf.log | head -1 || true)
+              [ -n "$URL" ] && break
+              sleep 2
+            done
+            if [ -n "$URL" ]; then
+              sleep 3
+              if curl -fsS -m 10 "$URL/health" >/dev/null 2>&1; then
+                echo "tunnel ok: $URL"
+                break
+              fi
+              echo "tunnel url not reachable, retrying"
+              URL=""
+            fi
+            [ -z "$URL" ] && tail -12 cf.log
           done
           if [ -z "$URL" ]; then
             echo "cloudflared failed, trying localhost.run"
