@@ -287,30 +287,19 @@ function dispatchEvent(ev) {
   if (type === 'message.part.updated' && part && part.id) {
     const pid = String(part.id);
     STATE.partTypes.set(pid, String(part.type || ''));
-    if (part.type === 'text' && typeof part.text === 'string' && part.text.length) {
+    if (part.type === 'text' && typeof part.text === 'string') {
       const prev = STATE.partBuf.get(pid) || '';
-      if (part.text.length > prev.length && part.text.startsWith(prev)) {
-        const rest = part.text.slice(prev.length);
+      if (part.text.length > prev.length) {
+        const rest = part.text.startsWith(prev) ? part.text.slice(prev.length) : part.text;
         STATE.partBuf.set(pid, part.text);
         if (rest) h.onDelta(rest);
-      } else if (!prev.length) {
-        STATE.partBuf.set(pid, part.text);
-        h.onDelta(part.text);
       }
     }
     return;
   }
 
-  if (type === 'message.part.delta') {
-    const pid = extractPartID(ev);
-    const ptype = pid ? STATE.partTypes.get(pid) : '';
-    if (ptype === 'reasoning' || ptype === 'step-start' || ptype === 'step-finish') return;
-    const d = extractDelta(ev);
-    if (!d) return;
-    if (pid) STATE.partBuf.set(pid, (STATE.partBuf.get(pid) || '') + d);
-    h.onDelta(d);
-    return;
-  }
+  // snapshots above are authoritative; deltas are ignored to avoid double/missed text
+  if (type === 'message.part.delta') return;
 
   if (type === 'message.updated') {
     const t = evTokens(ev);
@@ -358,7 +347,7 @@ function runServer(opts) {
   return new Promise((resolve) => {
     let done = false;
     let tokens = null;
-    let chars = 0;
+    let emitted = '';
 
     const finish = (err) => {
       if (done) return;
@@ -367,21 +356,44 @@ function runServer(opts) {
       STATE.handlers.delete(sessionID);
       STATE.partTypes.clear();
       STATE.partBuf.clear();
-      resolve({ ok: !err, error: err || '', text: '', sid: sessionID, tokens, finish: 'stop', streamed: chars });
+      resolve({ ok: !err, error: err || '', text: emitted, sid: sessionID, tokens, finish: 'stop', streamed: emitted.length });
     };
 
     const timer = setTimeout(() => { finish('upstream timeout'); }, TIMEOUT);
 
     if (signal) {
-      const onAbort = () => finish('client aborted');
       if (signal.aborted) return finish('client aborted');
-      signal.addEventListener('abort', onAbort);
+      signal.addEventListener('abort', () => finish('client aborted'));
     }
 
+    const reconcile = async () => {
+      try {
+        const j = await api('/session/' + sessionID + '/message');
+        const arr = Array.isArray(j) ? j : (j && (j.messages || j.data || j.items)) || [];
+        let full = '';
+        for (const m of arr) {
+          if (!m || m.role !== 'assistant') continue;
+          const parts = m.parts || m.content || [];
+          if (!Array.isArray(parts)) continue;
+          for (const p of parts) {
+            if (p && p.type === 'text' && typeof p.text === 'string') full += p.text;
+          }
+        }
+        if (full && full.length > emitted.length) {
+          const rest = full.startsWith(emitted) ? full.slice(emitted.length) : full;
+          emitted += rest;
+          onDelta(rest);
+        }
+      } catch (_) {}
+    };
+
     STATE.handlers.set(sessionID, {
-      onDelta: (d) => { chars += d.length; onDelta(d); },
+      onDelta: (d) => { emitted += d; onDelta(d); },
       onTokens: (t) => { tokens = t; },
-      onDone: (err) => finish(err)
+      onDone: async (err) => {
+        if (!err) await reconcile();
+        finish(err);
+      }
     });
 
     api('/session/' + sessionID + '/prompt_async', {
@@ -391,7 +403,7 @@ function runServer(opts) {
         agent: 'relay',
         parts: [{ type: 'text', text }]
       })
-    }).catch((e) => finish(String(e && e.message || e)));
+    }).catch((e) => finish(String((e && e.message) || e)));
   });
 }
 
