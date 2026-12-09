@@ -58,6 +58,8 @@ jobs:
           exit 1
 
       - name: Open tunnel
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
           nohup cloudflared tunnel --url http://127.0.0.1:8801 --no-autoupdate > cf.log 2>&1 &
@@ -96,7 +98,7 @@ jobs:
             const body = { message: "relay url", content: Buffer.from(url).toString("base64"), branch: "main" };
             if (sha) body.sha = sha;
             const r = await fetch(api, { method: "PUT", headers: { ...h, "Content-Type": "application/json" }, body: JSON.stringify(body) });
-            console.log("url.txt ->", r.status);
+            console.log("url.txt ->", r.status, (await r.text()).slice(0, 200));
           })();
           '
           {
