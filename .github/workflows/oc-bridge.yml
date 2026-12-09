@@ -40,6 +40,7 @@ jobs:
         run: |
           set -e
           mkdir -p work
+          cp opencode.jsonc work/opencode.jsonc
           OPENCODE_CWD="$PWD/work" \
           OC_TOKEN="$OC_TOKEN" \
           PORT=8801 \
