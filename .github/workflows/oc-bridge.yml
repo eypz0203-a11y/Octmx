@@ -147,6 +147,10 @@ jobs:
             "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/storage/kv/namespaces/$CF_KV/values/url" \
             -H "Authorization: Bearer $CF_TOKEN" -H "Content-Type: text/plain" --data "$URL" || echo 000)
           echo "kv write http=$code"
+          curl -s -m 15 -o /dev/null -X PUT \
+            "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/storage/kv/namespaces/$CF_KV/values/urls" \
+            -H "Authorization: Bearer $CF_TOKEN" -H "Content-Type: text/plain" \
+            --data "[\"$URL\"]" || true
           curl -s -m 15 -X PUT \
             "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/storage/kv/namespaces/$CF_KV/values/started" \
             -H "Authorization: Bearer $CF_TOKEN" -H "Content-Type: text/plain" \
