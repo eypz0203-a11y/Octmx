@@ -16,6 +16,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Kill stale runs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          node -e '
+          const t = process.env.GITHUB_TOKEN;
+          const repo = process.env.GITHUB_REPOSITORY;
+          const mine = Number(process.env.GITHUB_RUN_ID);
+          const h = { Authorization: "Bearer " + t, Accept: "application/vnd.github+json", "User-Agent": "relay" };
+          (async () => {
+            const r = await fetch("https://api.github.com/repos/" + repo + "/actions/workflows/oc-bridge.yml/runs?status=in_progress&per_page=20", { headers: h });
+            const j = await r.json();
+            for (const run of (j.workflow_runs || [])) {
+              if (run.id === mine) continue;
+              const c = await fetch("https://api.github.com/repos/" + repo + "/actions/runs/" + run.id + "/cancel", { method: "POST", headers: h });
+              console.log("cancel", run.id, c.status);
+            }
+          })();
+          '
+          sleep 25
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
